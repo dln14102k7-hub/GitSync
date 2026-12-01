@@ -1,0 +1,123 @@
+name: Build Vietnamese APK (Fork)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Free Disk Space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: true
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust/.cargo/config.toml') }}
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.88.0
+
+      - name: Create Secrets file from template
+        run: |
+          cp lib/constant/secrets.dart.template lib/constant/secrets.dart
+          sed -i 's/const oauthRedirectUrl = "";/const oauthRedirectUrl = "gitsync:\/\/auth";/' lib/constant/secrets.dart
+
+      - name: Setup Flutter SDK
+        uses: flutter-actions/setup-flutter@v4
+        with:
+          channel: stable
+          version: 3.35.2
+
+      - name: Set Up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+          cache: "gradle"
+
+      - name: Install flutter_rust_bridge_codegen
+        run: cargo install flutter_rust_bridge_codegen --version 2.12.0 --locked
+
+      - name: Install cargo-expand
+        run: cargo install cargo-expand --version 1.0.121 --locked
+
+      - name: Get Packages & Generate Localizations
+        run: |
+          flutter pub get
+          flutter gen-l10n
+
+      - name: Generate Rust
+        run: |
+          flutter_rust_bridge_codegen generate
+          git checkout HEAD -- rust/src/frb_generated.rs
+
+      - uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r29-beta4
+
+      - uses: SimonMarquis/android-accept-licenses@v1
+
+      - name: Build Release APK (arm64-v8a)
+        run: |
+          export CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f%s\x1f%s' "--remap-path-prefix=$HOME/.cargo/registry/src=/cargo/registry/src" "--remap-path-prefix=$GITHUB_WORKSPACE=." "-Ccodegen-units=1")
+          export SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
+          flutter build apk --release --split-per-abi --target-platform="android-arm64"
+
+      - name: Sign APK with self-signed release keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore release.jks \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias gitsync-vi \
+            -storepass gitsyncvi123 -keypass gitsyncvi123 \
+            -dname "CN=GitSync VI, OU=Community, O=GitSync, L=VN, S=VN, C=VN"
+
+          APK_IN="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+          APK_ALIGNED="build/app/outputs/flutter-apk/GitSync-vi-arm64-v8a-aligned.apk"
+          APK_OUT="build/app/outputs/flutter-apk/GitSync-vi-arm64-v8a.apk"
+
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$APK_IN" "$APK_ALIGNED"
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks release.jks \
+            --ks-key-alias gitsync-vi \
+            --ks-pass pass:gitsyncvi123 \
+            --key-pass pass:gitsyncvi123 \
+            --out "$APK_OUT" \
+            "$APK_ALIGNED"
+          "$BUILD_TOOLS_DIR/apksigner" verify "$APK_OUT"
+          ls -lh "$APK_OUT"
+
+      - name: Upload Signed APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GitSync-vi-arm64-v8a
+          path: build/app/outputs/flutter-apk/GitSync-vi-arm64-v8a.apk
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="vi-$(date -u +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" \
+            build/app/outputs/flutter-apk/GitSync-vi-arm64-v8a.apk \
+            --title "GitSync Tiếng Việt ($TAG)" \
+            --notes "Bản dựng APK Android (arm64-v8a) có hỗ trợ tiếng Việt từ nhánh main của fork."
